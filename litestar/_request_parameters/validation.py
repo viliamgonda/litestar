@@ -19,7 +19,9 @@ from litestar.enums import ParamType, ScopeType
 from litestar.exceptions import ClientException, SerializationException, ValidationException
 from litestar.params import ParameterKwarg, SkipValidationMarker
 from litestar.serialization import default_deserializer
+from litestar.typing import FieldDefinition, TypeAliasTypes
 from litestar.utils import get_origin_or_inner_type, is_class_and_subclass
+from litestar.utils.typing import unwrap_new_type
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Coroutine, Iterable, Mapping
@@ -29,7 +31,6 @@ if TYPE_CHECKING:
     from litestar.connection import ASGIConnection
     from litestar.dto import AbstractDTO
     from litestar.types import TypeDecodersSequence
-    from litestar.typing import FieldDefinition
 
 __all__ = ("RequestParameterValidationError", "RequestParameterValidator", "create_request_param_validaton_fn")
 
@@ -113,23 +114,85 @@ def _create_validation_exception(connection: ASGIConnection, messages: list[Erro
     return ValidationException(detail=f"Validation failed for {method} {path}", extra=messages)
 
 
-def _create_annotation(field_definition: FieldDefinition, meta_data: Meta | None = None) -> Any:
-    annotation = _normalize_annotation(field_definition=field_definition)
+def _field_metas(field_definition: FieldDefinition) -> tuple[Meta, ...]:
+    metas = [meta for meta in field_definition.metadata if isinstance(meta, Meta)]
+    kwarg_definition = field_definition.kwarg_definition
+    documentation_only = isinstance(kwarg_definition, ParameterKwarg) and kwarg_definition.documentation_only
+    if kwarg_definition and not documentation_only and kwarg_definition.is_constrained:
+        metas.append(kwarg_definition._msgspec_meta)
+    return tuple(metas)
 
-    if annotation is Any:
+
+def _apply_metas(annotation: Any, metas: tuple[Meta, ...]) -> Any:
+    if not metas or annotation is Any or annotation is Ellipsis:
         return annotation
+    return Annotated[(annotation, *metas)]
+
+
+def _resolve_type_alias(annotation: Any, origin: Any, args: tuple[Any, ...]) -> Any:
+    if isinstance(annotation, TypeAliasTypes):
+        return annotation.__value__
+    value = origin.__value__
+    if value_params := getattr(value, "__parameters__", ()):
+        typevar_map = dict(zip(origin.__type_params__, args, strict=True))
+        return value[tuple(typevar_map.get(param, param) for param in value_params)]
+    return value
+
+
+def _create_annotation(
+    field_definition: FieldDefinition,
+    extra_metas: tuple[Meta, ...] = (),
+    seen_aliases: frozenset[Any] = frozenset(),
+) -> Any:
+    annotation = _normalize_annotation(field_definition=field_definition)
+    if annotation is Any or annotation is Ellipsis:
+        return annotation
+
+    metas = (*_field_metas(field_definition), *extra_metas)
+
+    if field_definition.is_new_type:
+        return _create_annotation(
+            FieldDefinition.from_annotation(unwrap_new_type(annotation)),
+            extra_metas=metas,
+            seen_aliases=seen_aliases,
+        )
+
+    if field_definition.is_type_alias_type or isinstance(field_definition.origin, TypeAliasTypes):
+        if annotation in seen_aliases:
+            return _apply_metas(annotation, metas)
+        resolved = _resolve_type_alias(annotation, field_definition.origin, field_definition.args)
+        return _create_annotation(
+            FieldDefinition.from_annotation(resolved),
+            extra_metas=metas,
+            seen_aliases=seen_aliases | {annotation},
+        )
 
     if field_definition.is_union:
         types = [
-            _create_annotation(field_definition=inner_type, meta_data=meta_data)
+            _create_annotation(
+                inner_type,
+                extra_metas=metas,
+                seen_aliases=seen_aliases,
+            )
             for inner_type in field_definition.inner_types
             if not inner_type.is_none_type
         ]
         return Optional[Union[tuple(types)]] if field_definition.is_optional else Union[tuple(types)]  # pyright: ignore # noqa: UP045
 
-    if meta_data:
-        annotation = Annotated[annotation, meta_data]
-    return annotation
+    if (
+        field_definition.inner_types
+        and not field_definition.is_literal
+        and field_definition.safe_generic_origin is not None
+    ):
+        rebuilt_args = tuple(
+            _create_annotation(inner_type, seen_aliases=seen_aliases) for inner_type in field_definition.inner_types
+        )
+        if any(
+            rebuilt is not inner.raw for rebuilt, inner in zip(rebuilt_args, field_definition.inner_types, strict=True)
+        ):
+            annotation = field_definition.safe_generic_origin[rebuilt_args]
+
+    return _apply_metas(annotation, metas)
 
 
 class RequestParameterValidationError(Exception):
@@ -142,12 +205,9 @@ class RequestParameterValidationError(Exception):
 
 
 def _annotation_for(field_definition: FieldDefinition) -> Any:
-    kwarg_definition = field_definition.kwarg_definition
-    documentation_only = isinstance(kwarg_definition, ParameterKwarg) and kwarg_definition.documentation_only
     return _create_annotation(
         # the name of a declaring parameter must not decide how the value is validated
-        field_definition=dataclasses.replace(field_definition, name=""),
-        meta_data=kwarg_definition._msgspec_meta if kwarg_definition and not documentation_only else None,
+        dataclasses.replace(field_definition, name=""),
     )
 
 

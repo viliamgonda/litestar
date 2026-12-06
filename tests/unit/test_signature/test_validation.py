@@ -1,26 +1,32 @@
 # pyright: reportUnnecessaryTypeIgnoreComment=false
 
 from dataclasses import dataclass
-from typing import Annotated, Generic, Optional, TypeVar
+from typing import Annotated, Generic, NewType, Optional, TypeAlias, TypeVar
 
 import pytest
+from annotated_types import Interval, MinLen
 from attr import define
-from typing_extensions import TypedDict
+from msgspec import Meta
+from typing_extensions import TypeAliasType, TypedDict
 
 from litestar import Litestar, get, post
+from litestar._request_parameters.validation import _annotation_for
 from litestar.di import NamedDependency, Provide
 from litestar.exceptions import ImproperlyConfiguredException
 from litestar.params import (
     CookieParameter,
     FromHeader,
+    FromPath,
     FromQuery,
     HeaderParameter,
     JSONBody,
     PathParameter,
     QueryParameter,
+    SkipValidation,
 )
 from litestar.status_codes import HTTP_400_BAD_REQUEST
 from litestar.testing import create_test_client
+from litestar.typing import FieldDefinition
 
 
 def test_parameter_without_annotation_raises() -> None:
@@ -316,3 +322,114 @@ def test_separate_model_namespace() -> None:
     with create_test_client([get_connection, get_deserializer], raise_server_exceptions=True, debug=True) as client:
         assert client.get("/connection").text == "connection"
         assert client.get("/deserializer").text == "deserializer"
+
+
+_Bounded: TypeAlias = Annotated[int, Interval(le=10)]
+_BoundedAlias = TypeAliasType("_BoundedAlias", Annotated[int, Interval(le=10)])
+_BoundedMetaAlias = TypeAliasType("_BoundedMetaAlias", Annotated[int, Meta(le=10)])
+_BoundedNewType = NewType("_BoundedNewType", _Bounded)  # pyright: ignore[reportGeneralTypeIssues]
+_AliasNewType = NewType("_AliasNewType", _BoundedAlias)  # pyright: ignore[reportGeneralTypeIssues]
+_ElemT = TypeVar("_ElemT")
+_BoundedBox = TypeAliasType("_BoundedBox", Annotated[list[_ElemT], MinLen(2)], type_params=(_ElemT,))
+_RecursiveAlias = TypeAliasType("_RecursiveAlias", "int | list[_RecursiveAlias]")
+
+
+def test_nested_constraints_enforced_across_type_alias_union_newtype_and_meta() -> None:
+    @get("/type-alias")
+    async def type_alias(v: FromQuery[_BoundedAlias]) -> int:
+        return v
+
+    @get("/optional")
+    async def optional(v: FromQuery[_Bounded | None] = None) -> int | None:
+        return v
+
+    @get("/newtype")
+    async def newtype(v: FromQuery[_BoundedNewType]) -> int:  # pyright: ignore[reportInvalidTypeForm]
+        return v
+
+    @get("/alias-newtype")
+    async def alias_newtype(v: FromQuery[_AliasNewType]) -> int:
+        return v
+
+    @get("/meta")
+    async def meta(v: FromQuery[Annotated[int, Meta(le=10)]]) -> int:
+        return v
+
+    @get("/meta-alias")
+    async def meta_alias(v: FromQuery[_BoundedMetaAlias]) -> int:
+        return v
+
+    @get("/union-outer-inner")
+    async def union_outer_inner(v: Annotated[_Bounded | None, QueryParameter(ge=1)] = None) -> int | None:
+        return v
+
+    @get("/list-bounded")
+    async def list_bounded(v: FromQuery[list[_Bounded]]) -> list[int]:
+        return v
+
+    @post("/box-bounded")
+    async def box_bounded(data: JSONBody[_BoundedBox[_Bounded]]) -> list[int]:
+        return data
+
+    @get("/path/{v:int}")
+    async def path_param(v: FromPath[_BoundedAlias]) -> int:
+        return v
+
+    @get("/header")
+    async def header_param(v: FromHeader[_BoundedNewType]) -> int:  # pyright: ignore[reportInvalidTypeForm]
+        return v
+
+    with create_test_client(
+        [
+            type_alias,
+            optional,
+            newtype,
+            alias_newtype,
+            meta,
+            meta_alias,
+            union_outer_inner,
+            list_bounded,
+            box_bounded,
+            path_param,
+            header_param,
+        ]
+    ) as client:
+        for path in ("/type-alias", "/optional", "/newtype", "/alias-newtype", "/meta", "/meta-alias", "/list-bounded"):
+            assert client.get(f"{path}?v=11").status_code == HTTP_400_BAD_REQUEST
+            assert client.get(f"{path}?v=5").status_code == 200
+
+        assert client.get("/optional").status_code == 200
+        assert client.get("/union-outer-inner?v=0").status_code == HTTP_400_BAD_REQUEST
+        assert client.get("/union-outer-inner?v=11").status_code == HTTP_400_BAD_REQUEST
+        assert client.get("/union-outer-inner?v=5").status_code == 200
+
+        assert client.post("/box-bounded", json=[1]).status_code == HTTP_400_BAD_REQUEST
+        assert client.post("/box-bounded", json=[1, 11]).status_code == HTTP_400_BAD_REQUEST
+        assert client.post("/box-bounded", json=[1, 5]).status_code == 201
+
+        assert client.get("/path/11").status_code == HTTP_400_BAD_REQUEST
+        assert client.get("/path/5").status_code == 200
+
+        assert client.get("/header", headers={"v": "11"}).status_code == HTTP_400_BAD_REQUEST
+        assert client.get("/header", headers={"v": "5"}).status_code == 200
+
+
+def test_documentation_only_and_skip_validation_with_nested_constraints() -> None:
+    @get("/doc-only")
+    async def doc_only(v: Annotated[_BoundedAlias, QueryParameter(ge=5, documentation_only=True)]) -> int:
+        return v
+
+    @get("/skip")
+    async def skip(v: FromQuery[SkipValidation[_BoundedAlias]]) -> int:
+        return v
+
+    with create_test_client([doc_only, skip]) as client:
+        # Outer ge=5 is documentation_only, inner alias le=10 is still enforced.
+        assert client.get("/doc-only?v=1").status_code == 200
+        assert client.get("/doc-only?v=11").status_code == HTTP_400_BAD_REQUEST
+        assert client.get("/skip?v=11").status_code == 200
+
+
+def test_recursive_type_alias_does_not_recurse_infinitely() -> None:
+    annotation = _annotation_for(FieldDefinition.from_annotation(FromQuery[_RecursiveAlias]))  # type: ignore[misc]
+    assert annotation is not None
